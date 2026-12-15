@@ -1,0 +1,75 @@
+THE PIPELINE
+
+1) python clip_app.py
+   Paste a Twitch or YouTube VOD link.
+   Press "Find moments" (downloads only the chat).
+   Press "Download the best clips automatically" (audio-checks the strongest
+   moments, skips muted/silent VOD parts, then downloads the rest).
+   You can also type a moment yourself: 1:23:45, or a range 1:23:45-1:24:30,
+   and press "Download this moment".
+
+2) python layout_app.py
+   Add the clips from the clips folder.
+   Press "Make vertical videos".
+   The streamer's facecam is found automatically and put on top of a blurred
+   1080x1920 background. Clips without a corner facecam get the blurred layout.
+   Output: <name>_vertical.mp4 next to the original.
+
+3) python caption_app.py
+   Add the _vertical videos.
+   Click the phone preview to choose where the captions sit.
+   Press "Add captions to all videos".
+   Big bold captions are burned in at the spot you picked.
+   Output: <name>_captioned.mp4 next to the original.
+
+4) python effects_app.py   (optional: sound effects)
+   Add final videos and a timestamp (12.5 / 0:12.5 / 00:01:02.5).
+   Ding = bell chime + green flash. Camera shutter = click + white flash.
+   Preview the flash frame, then apply. Output: <name>_fx.mp4 next to the video.
+   The two sounds are CC0 downloads in voices/SFX/ (no attribution needed).
+
+ALL-IN-ONE
+   python clip_studio_pro.py   (NEW: better GUI, one window for the whole workflow)
+       Page 1 "Get clips": paste a link, press "Get the best clips". It reads only
+       the chat, checks the audio of the strongest moments (muted/silent VOD parts
+       are skipped and clips are moved onto the audible reaction), downloads them,
+       and (optionally) finishes them vertical + captioned + viral hook automatically.
+       Found moments are listed in stream order, with each start-end range shown
+       as one timestamp. Click one for a picture preview. Picture mode saves only
+       a PNG: it uses an already-downloaded clip when possible, otherwise it
+       fetches one frame from the stream (no video preview is kept). Switch
+       "Preview" to "Video" to download a silent video preview; "Replay" and
+       "Play with sound" work in Video mode. "Download this moment" downloads
+       the moment you are viewing.
+       If you spot a moment yourself while watching, type its time in
+       "Download a moment you spotted yourself" (1:23:45 or a range
+       1:23:45-1:24:30) and press "Download this moment".
+       Page 2 "Vertical 9:16": pick the look, preview a frame, make vertical videos.
+       Page 3 "Captions": click the phone preview to choose where captions sit,
+       then caption videos (makes a video vertical first if needed). Tick
+       "Re-caption existing videos" (on by default) to overwrite older captions
+       at the new spot; untick it to keep already-captioned files.
+       Page 4 "Auto hook": preview and add a viral intro. It zooms into the
+       streamer's reaction, bounces an arrow over it, plays a green ding, then
+       cuts into the full clip with a camera shutter and a white flash. Set a
+       reaction peak in seconds (blank = middle), or use the peak found from the
+       chat spike. Add the hook automatically after captions on Page 1.
+       Page 5 "Effects": type timestamps, add dings / camera shutters, preview and
+       render. Effects use the hook when it exists, so apply them after the hook.
+       The one-click pipeline cannot place these automatically.
+       Page 6 "Post to YouTube": link the account once, then upload. The posted
+       file is the _fx.mp4 when effects were applied, then the _hook.mp4, then
+       the captioned or vertical one.
+       The project list is remembered in work/clip_studio_pro.json.
+       Closing the window asks whether to remove the pasted link; Cancel or the
+       dialog's X keeps the app open if you clicked close by mistake.
+       Output: <name>_vertical.mp4, <name>_vertical_captioned.mp4,
+       <name>_hook.mp4 and <name>_fx.mp4 in clips/. Effect settings are shared
+       with effects_app.py.
+
+   python clip_studio.py       (older all-in-one: clips, layout, captions, posting)
+
+
+EXTRA
+   python post_app.py      (post a finished video to YouTube)
+   python chat_clipper.py  (command-line tool: make clips.csv + ffmpeg cut commands)

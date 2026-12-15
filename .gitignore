@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+
+# Generated media and runtime data
+clips/
+studio_output/
+work/
+voiceovers/
+*.part
+*.download
+*.log
+
+# Keep only the bundled SFX from voices/
+voices/*
+!voices/SFX/
+!voices/SFX/*
+
+# Debug symbols and archives
+*.pdb
+*.zip
+*.7z
+
+# Local secrets / settings
+.env
+client_secret*.json
+credentials*.json
+
+# Empty distribution folder
+TwitchDownloaderCLI-1.56.5-Windows-x64/
