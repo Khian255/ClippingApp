@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """
-Clip App - paste a Twitch or YouTube stream/VOD link, get the best moments.
+Clip App - paste a Twitch, Kick or YouTube stream/VOD, podcast or media link, get the best moments.
 
 It never downloads the full stream:
-  1. Gets just the chat (small).
-  2. Finds chat spikes (uses chat_clipper.py in the same folder).
+  1. Gets just the chat (small) when a chat replay exists; otherwise reads
+     subtitles or transcribes the speech for regular YouTube videos and podcasts.
+  2. Finds the strongest moments (chat_clipper.py for chat).
   3. Audio-checks the strongest moments, skips muted/silent VOD parts, and
      downloads only the 30-60s around the good ones.
      You can also type a time (1:23:45 or 1:23:45-1:24:30) to grab a moment yourself.
 
 Twitch needs TwitchDownloaderCLI.exe in this folder (already included).
-YouTube needs yt-dlp and a stream that kept its chat replay.
 Kick works too when you supply an exported chat file.
+Podcasts can be local audio/video files, direct media URLs or RSS/Atom feeds.
+YouTube videos with chat replay use the chat; regular videos and YouTube-hosted
+podcasts use subtitles or local faster-whisper transcription.
 
 Run:     python clip_app.py
 
-Setup:   pip install yt-dlp
+Setup:   python -m pip install -r requirements.txt
+         Node.js 22+ and the bgutil PO-token provider for YouTube (see README)
          ffmpeg installed (winget install ffmpeg)
          TwitchDownloaderCLI.exe in this folder (Twitch only)
 
@@ -24,6 +28,7 @@ Next steps: python layout_app.py   (vertical Shorts/TikTok layout)
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 import queue
@@ -33,6 +38,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -44,45 +52,168 @@ try:
     import chat_clipper as cc
 except ImportError:
     cc = None
+import moment_ranker
 
 SENSITIVITY = {  # name: (z, min_ratio, min_reactions near the peak)
     "Fewer, stronger clips": (3.5, 2.5, 4),
     "Normal": (2.5, 2.0, 2),
     "More clips": (1.8, 1.5, 1),
 }
-PLATFORMS = ["Auto-detect", "Twitch", "Kick", "YouTube"]
+PLATFORMS = ["Auto-detect", "Twitch", "Kick", "YouTube", "Podcast"]
+PODCAST_EXTENSIONS = (".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac", ".aac", ".wma",
+                      ".aiff", ".aif", ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".ts")
 MIN_GAP = 30          # seconds between two automatically picked moments
+CHAT_PART_SECONDS = 1800  # long VOD chats are fetched in pieces; one huge request can stall
+CHAT_WORKERS = 3
 NOFLASH = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+RANK_POOL_EXTRA = 8
+RANK_POOL_MAX = 32
+LEGACY_SETTINGS = ("ai_rerank", "ai_model")
+
+
+class Cancelled(Exception):
+    """Raised when the user cancels an active job."""
+    pass
 
 
 # ---------- links ----------
+def youtube_id(text):
+    """The 11-character video id from a YouTube URL or a bare video id."""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", t):
+        return t
+    raw = t if "://" in t else "https://" + t
+    try:
+        u = urlsplit(raw)
+        host = (u.hostname or "").lower()
+        parts = [p for p in u.path.split("/") if p]
+        if host == "youtu.be" or host.endswith(".youtu.be"):
+            if parts and re.fullmatch(r"[A-Za-z0-9_-]{11}", parts[0]):
+                return parts[0]
+        elif (host == "youtube.com" or host.endswith(".youtube.com")
+              or host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com")):
+            if (len(parts) >= 2 and parts[0] in ("live", "shorts", "embed", "v", "watch")
+                    and re.fullmatch(r"[A-Za-z0-9_-]{11}", parts[1])):
+                return parts[1]
+            for key, vals in parse_qs(u.query).items():
+                if key.lower() != "v":
+                    continue
+                for val in vals:
+                    if re.fullmatch(r"[A-Za-z0-9_-]{11}", val):
+                        return val
+    except ValueError:
+        pass
+    m = re.search(r"(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/|/v/)([A-Za-z0-9_-]{11})", t)
+    return m.group(1) if m else None
+
+
+def _podcast_source(text, explicit=False):
+    raw = str(text or "").strip().strip('"').strip()
+    if not raw:
+        return None
+    path = os.path.abspath(os.path.expanduser(raw))
+    if os.path.isfile(path):
+        ext = os.path.splitext(path)[1].lower()
+        if explicit or ext in PODCAST_EXTENSIONS:
+            return path
+        return None
+    if not re.match(r"^https?://", raw, re.I):
+        return None
+    path_part = urlsplit(raw).path.lower()
+    ext = os.path.splitext(path_part)[1]
+    low = raw.lower()
+    feedish = (ext in (".xml", ".rss") or "/feed" in path_part or "feeds." in low
+               or "podcast" in low)
+    if explicit or ext in PODCAST_EXTENSIONS or feedish:
+        return raw
+    return None
+
+
+def podcast_id(source):
+    raw = str(source or "").strip().strip('"')
+    if re.match(r"^https?://", raw, re.I):
+        name = os.path.basename(urlsplit(raw).path.rstrip("/"))
+    else:
+        name = os.path.basename(raw.replace("\\", "/").rstrip("/"))
+    base = os.path.splitext(name)[0]
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", base).strip("_")[:30] or "audio"
+    digest = hashlib.sha1(os.path.normcase(raw).encode("utf-8", "replace")).hexdigest()[:8]
+    return f"{slug}_{digest}"
+
+
 def parse_link(text, platform="Auto-detect"):
     """Returns (platform, id, url) or None."""
     t = text.strip()
     plat = platform
+    if plat == "Podcast":
+        src = _podcast_source(t, explicit=True)
+        if src:
+            return plat, podcast_id(src), src
+        return None
     if plat == "Auto-detect":
+        raw = t.strip().strip('"')
+        if os.path.isfile(os.path.abspath(os.path.expanduser(raw))):
+            src = _podcast_source(raw)
+            if src:
+                return "Podcast", podcast_id(src), src
         low = t.lower()
         if "twitch.tv" in low or re.fullmatch(r"\d{6,}", t):
             plat = "Twitch"
         elif "kick.com" in low:
             plat = "Kick"
-        elif "youtube.com" in low or "youtu.be" in low:
+        elif "youtube.com" in low or "youtu.be" in low or "youtube-nocookie.com" in low:
             plat = "YouTube"
         else:
+            src = _podcast_source(t)
+            if src:
+                return "Podcast", podcast_id(src), src
             return None
     if plat == "Twitch":
         m = re.search(r"twitch\.tv/videos/(\d+)", t) or re.fullmatch(r"(\d{6,})", t)
         if m:
             return plat, m.group(1), f"https://www.twitch.tv/videos/{m.group(1)}"
     elif plat == "YouTube":
-        m = re.search(r"(?:v=|youtu\.be/|/live/|/shorts/)([A-Za-z0-9_-]{11})", t)
-        if m:
-            return plat, m.group(1), f"https://www.youtube.com/watch?v={m.group(1)}"
+        vid = youtube_id(t)
+        if vid:
+            return plat, vid, f"https://www.youtube.com/watch?v={vid}"
     elif plat == "Kick":
         m = re.search(r"kick\.com/[^/\s]+/videos/([A-Za-z0-9-]+)", t)
         if m:
             return plat, m.group(1)[:8], t.split("?")[0]
+    elif plat == "Podcast":
+        src = _podcast_source(t, explicit=True)
+        if src:
+            return plat, podcast_id(src), src
     return None
+
+
+def speech_moments(info, pre, post, top, sens, log, model="base", lang="Auto-detect",
+                   pool_top=None, auto_timing=False, auto_target=30.0):
+    """Find moments from the video/podcast speech instead of live chat."""
+    import speech_clipper as sp
+    opts = {"pre": pre, "post": post, "top": top, "sens": sens,
+            "model": model, "lang": lang}
+    if pool_top is not None:
+        opts["pool_top"] = pool_top
+    if auto_timing:
+        opts["auto_timing"] = True
+        opts["auto_target"] = float(auto_target)
+    return sp.moments_for(info, opts, log)
+
+
+def download_moment(info, clip, dst, quality, log, stem=None):
+    """Download/cut one moment into dst. Returns the command exit code."""
+    if info[0] == "Podcast":
+        import speech_clipper as sp
+        try:
+            sp.cut_clip(info, clip, dst, quality, log)
+            return 0 if os.path.exists(dst) and os.path.getsize(dst) > 5000 else 1
+        except Exception as e:
+            log("   " + str(e))
+            return 1
+    return run(ytdlp_cmd(info[2], clip, stem or os.path.splitext(dst)[0], quality), log)
 
 
 # ---------- chat files ----------
@@ -259,6 +390,154 @@ def load_chat(path, platform):
     return parse_generic_chat(path)
 
 
+# ---------- Twitch chat download (in pieces so long VODs don't stall) ----------
+def _twitch_chat_ok(path):
+    """True only for a complete TwitchDownloader chat JSON, not a 0-byte leftover."""
+    try:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) < 2:
+            return False
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return (isinstance(data, dict) and isinstance(data.get("video"), dict)
+                and isinstance(data.get("comments"), list))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _twitch_chat_length(cli, vid):
+    """Ask TwitchDownloader (or yt-dlp) for the VOD length in seconds."""
+    out = ""
+    try:
+        p = subprocess.run(
+            [cli, "info", "-u", vid, "-f", "Raw", "--banner", "false", "--log-level", "Error"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            encoding="utf-8", errors="replace", creationflags=NOFLASH, timeout=90)
+        out = p.stdout or ""
+    except Exception:
+        pass
+    m = re.search(r'"lengthSeconds"\s*:\s*(\d+(?:\.\d+)?)', out)
+    if not m:
+        try:
+            p = subprocess.run(
+                ytdlp_base("--skip-download", "--print", "duration",
+                           f"https://www.twitch.tv/videos/{vid}"),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                encoding="utf-8", errors="replace", creationflags=NOFLASH, timeout=90)
+            lines = [x.strip() for x in (p.stdout or "").splitlines() if x.strip()]
+            if lines:
+                m = re.fullmatch(r"(\d+(?:\.\d+)?)", lines[-1])
+        except Exception:
+            pass
+    if not m:
+        raise RuntimeError("Could not read the VOD length for the chat download. "
+                           "Check the link, or that the VOD still exists.")
+    return max(1, int(float(m.group(1))))
+
+
+def _twitch_comment_key(c):
+    if c.get("_id"):
+        return ("id", str(c["_id"]))
+    return ("row", str(c.get("content_offset_seconds")), str(c.get("created_at")),
+            str((c.get("commenter") or {}).get("name")),
+            str((c.get("message") or {}).get("body")))
+
+
+def _merge_twitch_chat(parts, dst, total_length):
+    meta = None
+    comments = []
+    seen = set()
+    for path in parts:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if meta is None:
+            meta = data
+        for c in data.get("comments") or []:
+            key = _twitch_comment_key(c)
+            if key not in seen:
+                seen.add(key)
+                comments.append(c)
+    if not isinstance(meta, dict) or not comments:
+        raise RuntimeError("Twitch returned no chat messages for this VOD.")
+    comments.sort(key=lambda c: float(c.get("content_offset_seconds") or 0))
+    meta["comments"] = comments
+    v = dict(meta.get("video") or {})
+    v["start"] = 0
+    v["end"] = total_length
+    v["length"] = total_length
+    meta["video"] = v
+    tmp = dst + ".merge.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, dst)
+    return len(comments)
+
+
+def download_twitch_chat(cli, vid, dst, log, cancel_event=None):
+    """Fetch a VOD chat in 30-minute pieces, resumably, then merge it."""
+    length = _twitch_chat_length(cli, vid)
+    parts_dir = os.path.join(WORK, f"{vid}_chat_parts")
+    os.makedirs(parts_dir, exist_ok=True)
+    n = max(1, (length + CHAT_PART_SECONDS - 1) // CHAT_PART_SECONDS)
+    jobs = []
+    for i in range(n):
+        start = i * CHAT_PART_SECONDS
+        end = min(length, start + CHAT_PART_SECONDS)
+        part = os.path.join(parts_dir, f"part_{i:04d}_{start}_{end}.json")
+        jobs.append((i, start, end, part))
+    cancel = cancel_event or threading.Event()
+    log(f"Chat is {hms(length)} long; fetching it in {n} piece(s).")
+
+    def fetch_one(job):
+        i, start, end, part = job
+        if _twitch_chat_ok(part):
+            return True
+        tmpdir = os.path.join(parts_dir, f"tmp_{i:04d}")
+        os.makedirs(tmpdir, exist_ok=True)
+        last = "no output"
+        for attempt in range(1, 4):
+            if cancel.is_set():
+                raise Cancelled()
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except OSError:
+                pass
+            cmd = [cli, "chatdownload", "-u", vid, "-o", part,
+                   "-b", hms(start), "-e", hms(end),
+                   "--collision", "Overwrite", "--banner", "false",
+                   "--log-level", "Error", "-t", "2", "--temp-path", tmpdir]
+            rc = run(cmd, log, cancel_event=cancel)
+            if rc == 0 and _twitch_chat_ok(part):
+                return False
+            if cancel.is_set():
+                raise Cancelled()
+            last = f"exit {rc}"
+            if attempt < 3:
+                time.sleep(2 * attempt)
+        raise RuntimeError(f"Chat download failed for {hms(start)}-{hms(end)} ({last}). "
+                           "Check the link, or that the VOD still exists.")
+
+    done = reused = 0
+    with ThreadPoolExecutor(max_workers=min(CHAT_WORKERS, n)) as ex:
+        futs = {ex.submit(fetch_one, job): job for job in jobs}
+        try:
+            for fut in as_completed(futs):
+                if fut.result():
+                    reused += 1
+                done += 1
+                extra = f" ({reused} reused)" if reused else ""
+                log(f"Chat pieces: {done}/{n} done{extra}")
+        except BaseException:
+            cancel.set()
+            for fut in futs:
+                fut.cancel()
+            raise
+    log("Merging chat pieces...")
+    count = _merge_twitch_chat([j[3] for j in jobs], dst, length)
+    shutil.rmtree(parts_dir, ignore_errors=True)
+    log(f"Chat ready: {count:,} messages.")
+
+
 # ---------- core logic ----------
 def find_cli():
     for name in ("TwitchDownloaderCLI.exe", "TwitchDownloaderCLI"):
@@ -307,7 +586,77 @@ def parse_range(text):
     return (start, None) if start is not None else None
 
 
-def analyze(chat_path, platform, pre, post, sens, top):
+def rank_pool_size(top):
+    """How many heuristic candidates local scoring may choose from."""
+    top = max(1, int(top))
+    return max(top, min(RANK_POOL_MAX, top + RANK_POOL_EXTRA))
+
+
+def _heuristic_strength(clip):
+    try:
+        return float(clip.get("score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def moment_strength(clip):
+    """Display/ranking strength: local combined score when present, else the usual score."""
+    value = clip.get("rank_score")
+    if value is None:
+        return _heuristic_strength(clip)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return _heuristic_strength(clip)
+
+
+def heuristic_moments(clips, top=None):
+    """Heuristic ordering/trim used if the local ranker cannot run."""
+    ordered = sorted((dict(c) for c in clips or []),
+                     key=lambda c: (-_heuristic_strength(c), float(c.get("start", 0)),
+                                    float(c.get("end", 0))))
+    if top is not None:
+        ordered = ordered[:max(0, int(top))]
+    return sorted(ordered, key=lambda c: (float(c.get("start", 0)), float(c.get("end", 0))))
+
+
+def log_ranking(clips, log, heading="Local scoring"):
+    """Log the strongest current moments and a short local reason for each."""
+    if not clips or log is None:
+        return
+    bits = []
+    for c in sorted(clips, key=lambda c: (-moment_strength(c),
+                                          float(c.get("start", 0))))[:3]:
+        reason = str(c.get("rank_reason") or "no reason").rstrip(".")
+        if len(reason) > 90:
+            reason = reason[:87].rstrip() + "..."
+        bits.append(f"{hms(c['start'])} ({moment_strength(c):.0f}: {reason})")
+    if bits:
+        log(f"{heading} top pick(s): " + "; ".join(bits))
+
+
+def rank_moments(clips, top=None, log=None, cancel_event=None):
+    """Cheap initial local scoring from chat/speech signals before any audio check."""
+    original = list(clips or [])
+    if not original:
+        return []
+    try:
+        ranked = moment_ranker.rank_candidates(original, top=top, log=log,
+                                               cancel_event=cancel_event)
+    except moment_ranker.RankCancelled as exc:
+        raise Cancelled() from exc
+    except Exception as exc:
+        if cancel_event is not None and cancel_event.is_set():
+            raise Cancelled() from exc
+        if log is not None:
+            msg = (str(exc) or exc.__class__.__name__).strip().rstrip(".!?")
+            log(f"Local scoring failed ({msg}); using the usual scores.")
+        return heuristic_moments(original, top)
+    log_ranking(ranked, log)
+    return ranked
+
+
+def analyze(chat_path, platform, pre, post, sens, top, pool_top=None):
     z, ratio, min_reactions = SENSITIVITY[sens]
     a = argparse.Namespace(
         bucket=10, baseline_buckets=18, z=z, min_score=6, min_ratio=ratio,
@@ -321,7 +670,8 @@ def analyze(chat_path, platform, pre, post, sens, top):
         length = float(v["end"]) - float(v["start"])
     else:
         length = comments[-1][0] + 30
-    spikes = sorted(cc.find_spikes(comments, a), key=lambda s: s["score"], reverse=True)[:top]
+    wanted = max(int(top), int(pool_top or top))
+    spikes = sorted(cc.find_spikes(comments, a), key=lambda s: s["score"], reverse=True)[:wanted]
     clips = []
     for s in spikes:
         peak = s["peak_bucket"] * a.bucket
@@ -329,7 +679,8 @@ def analyze(chat_path, platform, pre, post, sens, top):
         end = min(length, peak + a.bucket + post)
         end = min(end, start + 60)
         clips.append({"start": start, "end": end, "score": s["score"],
-                      "chatters": s["unique_chatters"], "t": peak})
+                      "chatters": s["unique_chatters"], "t": peak,
+                      "group_start": s.get("group_start"), "group_end": s.get("group_end")})
     clips.sort(key=lambda c: c["start"])
     return clips, length, meta.get("note")
 
@@ -340,7 +691,7 @@ def clip_name(plat, vid, clip):
 
 def existing_starts(plat, vid, out_dir=CLIPS):
     """Start seconds of clips of this stream that are already downloaded."""
-    pats = [re.compile(rf"^(?:{re.escape(plat.lower())}_{re.escape(vid)}|{re.escape(vid)})_(\d\d)-(\d\d)-(\d\d)\.mp4$")]
+    pats = [re.compile(rf"^(?:{re.escape(plat.lower())}_{re.escape(vid)}|{re.escape(vid)})_(\d\d)-(\d\d)-(\d\d)(?:_(?:vertical|vertical_captioned|hook|fx))?\.mp4$")]
     out = set()
     if os.path.isdir(out_dir):
         for name in os.listdir(out_dir):
@@ -355,7 +706,8 @@ def existing_starts(plat, vid, out_dir=CLIPS):
 def pick_best(clips, n, taken=(), min_gap=MIN_GAP):
     """The strongest n moments, spaced apart and not already downloaded."""
     chosen = []
-    for c in sorted(clips, key=lambda c: -c["score"]):
+    for c in sorted(clips, key=lambda c: (-moment_strength(c), -_heuristic_strength(c),
+                                          float(c.get("start", 0)), float(c.get("end", 0)))):
         if any(abs(c["start"] - x["start"]) < min_gap for x in chosen):
             continue
         if any(abs(c["start"] - t) < min_gap for t in taken):
@@ -370,7 +722,11 @@ def load_settings():
     try:
         with open(SETTINGS, "r", encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        if isinstance(d, dict):
+            for key in LEGACY_SETTINGS:
+                d.pop(key, None)
+            return d
+        return {}
     except (OSError, ValueError):
         return {}
 
@@ -440,35 +796,119 @@ def ask_close_action(parent, title="Close"):
     return result["value"]
 
 
+def _has_ejs():
+    try:
+        import importlib.util
+        return importlib.util.find_spec("yt_dlp_ejs") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def ytdlp_base(*args):
+    """yt-dlp command with the JS runtime, EJS solver, and PO-token fetch that YouTube needs."""
+    js = ["--extractor-args", "youtube:fetch_pot=always"]
+    if not shutil.which("deno"):
+        for name, exe in (("node", "node"), ("bun", "bun"), ("quickjs", "qjs")):
+            if shutil.which(exe):
+                js.extend(("--js-runtimes", name))
+                break
+    if not _has_ejs():
+        js.extend(("--remote-components", "ejs:github"))
+    return [sys.executable, "-m", "yt_dlp", *js, *args]
+
+
 def ytdlp_cmd(url, clip, out_stem, quality):
-    return [sys.executable, "-m", "yt_dlp", url,
+    return ytdlp_base(url,
             "--download-sections", f"*{hms(clip['start'])}-{hms(clip['end'])}",
             "--force-keyframes-at-cuts",
             "-f", f"bv*[height<={quality}]+ba/b[height<={quality}]/b",
             "--merge-output-format", "mp4", "--no-playlist",
-            "-o", out_stem + ".%(ext)s"]
+            "-o", out_stem + ".%(ext)s")
 
 
-def run(cmd, log, cwd=None):
+def _stop_process(p):
+    if p is None:
+        return
+    try:
+        if p.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           creationflags=NOFLASH)
+        else:
+            p.terminate()
+    except Exception:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+    try:
+        p.wait(timeout=3)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
+def run(cmd, log, cwd=None, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise Cancelled()
     log("> " + " ".join(cmd[:4]) + " ...")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, errors="replace", creationflags=NOFLASH, cwd=cwd)
-    for line in p.stdout:
-        line = line.strip()
-        if line and ("rror" in line or line.startswith("[download]") or "frame=" in line):
-            log("   " + line[:110])
-    p.wait()
-    return p.returncode
+    lines = queue.Queue()
+    def _reader():
+        try:
+            for raw in iter(p.stdout.readline, ""):
+                lines.put(raw)
+        except Exception:
+            pass
+        finally:
+            lines.put(None)
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _stop_process(p)
+                raise Cancelled()
+            try:
+                raw = lines.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if raw is None:
+                break
+            line = raw.strip()
+            if line and (line.startswith(("WARNING:", "ERROR:")) or "rror" in line
+                         or line.startswith("[download]") or "frame=" in line):
+                log("   " + line[:240])
+        p.wait()
+        if cancel_event is not None and cancel_event.is_set():
+            raise Cancelled()
+        return p.returncode
+    finally:
+        if p.poll() is None:
+            _stop_process(p)
+        try:
+            p.stdout.close()
+        except Exception:
+            pass
+        reader.join(timeout=1.0)
 
 
 # ---------- audio check (skip muted VOD moments, centre the clip) ----------
-def _probe_audio(url, clip, out_stem, log):
+def _probe_audio(url, clip, out_stem, log, cancel_event=None):
     """Download just the audio around one candidate. Returns (rc, path or None)."""
-    cmd = [sys.executable, "-m", "yt_dlp", url,
+    cmd = ytdlp_base(url,
            "--download-sections", f"*{hms(clip['start'])}-{hms(clip['end'])}",
            "-f", "ba/b", "--no-playlist", "--no-part", "--no-warnings",
-           "-o", out_stem + ".%(ext)s"]
-    rc = run(cmd, log)
+           "-o", out_stem + ".%(ext)s")
+    rc = run(cmd, log, cancel_event=cancel_event)
     folder, base = os.path.split(out_stem)
     try:
         names = os.listdir(folder)
@@ -480,101 +920,93 @@ def _probe_audio(url, clip, out_stem, log):
     return rc, None
 
 
-def _audio_stats(path, pre):
-    """Peak/median loudness of a short audio file, plus where the reaction is."""
-    try:
-        import numpy as np
-    except ImportError:
-        raise RuntimeError("numpy is missing. Install it with: pip install numpy")
-    p = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1",
-         "-ar", "8000", "-f", "f32le", "pipe:1"],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOFLASH)
-    if p.returncode != 0 or not p.stdout:
-        return None
-    data = np.frombuffer(p.stdout, dtype=np.float32)
-    step = 4000  # 0.5 s at 8 kHz
-    if data.size < step * 3:
-        return None
-    frames = data.size // step
-    rms = np.sqrt(np.mean(data[:frames * step].reshape(frames, step).astype(np.float64) ** 2, axis=1))
-    # Ignore the first/last bit: yt-dlp cuts often add a click at the section start.
-    first, last = 2, max(2, frames - 1)
-    core = rms[first:last]
-    if core.size == 0:
-        return None
-    peak = float(np.max(core))
-    median = float(np.median(core))
-    peak_i = int(np.argmax(core)) + first
-    # The chat spike should be around "pre" seconds into the clip. Check that window.
-    w0 = min(max(first, int((pre - 3) / 0.5)), last - 1)
-    w1 = min(last, max(w0 + 1, int((pre + 13) / 0.5)))
-    win = rms[w0:w1]
-    quiet = 10.0 ** (-42.0 / 20.0)
-    strong = int(np.count_nonzero(win > quiet)) if win.size else 0
-    # A single click at the edge is not a reaction: look for ~2 s of real sound.
-    k = min(4, win.size) if win.size else 1
-    smooth = np.convolve(win, np.ones(k) / k, mode="valid") if win.size >= k else win
-    focus_i = int(np.argmax(smooth)) + w0 + k // 2 if smooth.size else peak_i
-    focus = float(np.max(smooth)) if smooth.size else peak
-    if peak <= 1e-7:
-        return {"peak_db": -180.0, "focus_db": -180.0, "ratio": 1.0,
-                "focus_sec": 0.0, "focus_strong": 0}
-    return {
-        "peak_db": 20.0 * float(np.log10(peak)),
-        "focus_db": 20.0 * float(np.log10(max(focus, 1e-7))),
-        "ratio": peak / max(median, 1e-7),
-        "focus_sec": focus_i * 0.5,
-        "focus_strong": strong,
-    }
-
-
-def verify_clips(info, clips, pre, video_len, log, progress=None):
-    """Keep moments that actually have sound, and move each start to its loudest reaction."""
+def verify_clips(info, clips, pre, video_len, log, progress=None, auto_timing=False, cancel_event=None):
+    """Keep moments that actually have sound, move each start to its loudest reaction, and rescore."""
     plat, vid, url = info
     tmp = tempfile.mkdtemp(prefix="clipcheck_")
     live = []
+    audio_features = []
     dead = 0
     try:
         for n, c in enumerate(clips, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise Cancelled()
             if progress:
                 progress(n, len(clips))
             log(f"Checking the audio at {hms(c['start'])} ({n}/{len(clips)})...")
+            pth = path = None
+            analysis = None
             try:
-                rc, path = _probe_audio(url, c, os.path.join(tmp, f"p{n}"), log)
-                stats = _audio_stats(path, pre) if path else None
+                if plat == "Podcast":
+                    import speech_clipper as sp
+                    rc, pth = sp.probe_audio_clip(info, c, os.path.join(tmp, f"p{n}"), log,
+                                                  cancel_event=cancel_event)
+                    if pth:
+                        analysis = moment_ranker.analyze_audio(
+                            pth, pre=pre, log=log, cancel_event=cancel_event)
+                else:
+                    rc, path = _probe_audio(url, c, os.path.join(tmp, f"p{n}"), log,
+                                            cancel_event=cancel_event)
+                    if path:
+                        analysis = moment_ranker.analyze_audio(
+                            path, pre=pre, log=log, cancel_event=cancel_event)
+            except moment_ranker.RankCancelled as exc:
+                raise Cancelled() from exc
+            except Cancelled:
+                raise
             except Exception as e:
                 log(f"   could not check the audio ({e}); keeping the moment as it is.")
                 live.append(dict(c))
+                audio_features.append(None)
                 continue
-            if path:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            finally:
+                probe = pth if plat == "Podcast" else path
+                if probe:
+                    try:
+                        os.remove(probe)
+                    except OSError:
+                        pass
+            stats = analysis["stats"] if analysis else None
             if stats is None:
                 log("   could not check the audio here; keeping the moment as it is.")
                 live.append(dict(c))
+                audio_features.append(None)
                 continue
             if stats["peak_db"] < -42.0 or stats["focus_db"] < -42.0 or stats["focus_strong"] < 3:
                 log("   silent or muted on the VOD - skipped.")
                 dead += 1
                 continue
             dur = c["end"] - c["start"]
-            loudest = c["start"] + stats["focus_sec"]
-            start = max(0.0, loudest - pre)
-            if video_len:
-                start = min(start, max(0.0, video_len - dur))
             nc = dict(c)
-            nc["start"] = int(round(start))
-            nc["end"] = int(round(start + dur))
+            if not auto_timing:
+                loudest = c["start"] + stats["focus_sec"]
+                start = max(0.0, loudest - pre)
+                if video_len:
+                    start = min(start, max(0.0, video_len - dur))
+                nc["start"] = int(round(start))
+                nc["end"] = int(round(start + dur))
             nc["audio_ratio"] = round(stats["ratio"], 2)
             nc["audio_db"] = round(stats["focus_db"], 1)
             boost = 1.0 + 0.25 * min(2.0, max(0.0, stats["ratio"] - 1.0))
             nc["score"] = c["score"] * boost
             live.append(nc)
+            audio_features.append(analysis["features"])
         if dead:
             log(f"Audio check found {dead} muted/flat moment(s) and skipped them.")
+        if live:
+            try:
+                scored = moment_ranker.rank_with_audio(live, audio_features, log=log,
+                                                       cancel_event=cancel_event)
+            except moment_ranker.RankCancelled as exc:
+                raise Cancelled() from exc
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise Cancelled() from exc
+                msg = (str(exc) or exc.__class__.__name__).strip().rstrip(".")
+                log(f"Local audio scoring failed ({msg}); using the current audio checks.")
+            else:
+                live = scored
+                log_ranking(live, log, "Audio scoring")
         return live
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -632,7 +1064,18 @@ def main():
         if p:
             chat_var.set(p)
             chat_lbl.configure(text="Chat file: " + os.path.basename(p))
+
+    def pick_media():
+        p = filedialog.askopenfilename(
+            title="Choose a podcast audio or video file",
+            filetypes=[("Audio or video",
+                        "*.mp3 *.m4a *.wav *.ogg *.opus *.flac *.aac *.wma *.mp4 *.mov *.mkv *.webm *.avi *.m4v"),
+                       ("All files", "*.*")])
+        if p:
+            url_var.set(p)
+            plat_var.set("Podcast")
     ttk.Button(plat_row, text="Choose chat file", command=pick_chat).pack(side="right", padx=6)
+    ttk.Button(plat_row, text="Choose audio/video...", command=pick_media).pack(side="right", padx=6)
 
     opts = ttk.Frame(f)
     opts.pack(fill="x", **pad)
@@ -712,19 +1155,24 @@ def main():
                 "quality": q_var.get(),
                 "manual_len": max(5, min(180, int(manual_len_var.get()))),
             }
-            save_settings(s)
+            saved = load_settings()
+            saved.update(s)
+            save_settings(saved)
             return s
         except ValueError:
             messagebox.showerror("Clip App", "Please use whole numbers for the seconds, moments, clip counts and length.")
             return None
 
     def fill_table():
+        tree.heading("chatters", text="Signals" if state["clips"] and
+                     any(c.get("source") == "speech" for c in state["clips"]) else "Chatters")
         tree.delete(*tree.get_children())
         for i, c in enumerate(state["clips"]):
             saved = "yes" if any(abs(c["start"] - t) < 2 for t in state["saved"]) else ""
             tree.insert("", "end", iid=str(i),
                         values=(i + 1, hms(c["start"]), hms(c["end"]), hms(c["end"] - c["start"]),
-                                c["chatters"], f"{c['score']:.0f}", saved))
+                                c.get("signals", c.get("chatters", "")),
+                                f"{moment_strength(c):.0f}", saved))
         fresh = [str(i) for i, c in enumerate(state["clips"])
                  if not any(abs(c["start"] - t) < 2 for t in state["saved"])]
         tree.selection_set(fresh[:5])
@@ -733,34 +1181,58 @@ def main():
         plat, vid, url = info
         try:
             os.makedirs(WORK, exist_ok=True)
-            if plat == "Twitch":
-                chat = os.path.join(WORK, f"{vid}_chat.json")
-                if not os.path.exists(chat):
-                    cli = find_cli()
-                    if not cli:
-                        raise RuntimeError("TwitchDownloaderCLI not found. Put TwitchDownloaderCLI.exe in this folder.")
-                    log("Downloading the chat only (no video)... this can take a few minutes for long streams.")
-                    if run([cli, "chatdownload", "-u", vid, "-o", chat], log) != 0 or not os.path.exists(chat):
-                        raise RuntimeError("Chat download failed. Check the link, or that the VOD still exists.")
-                else:
-                    log("Using the chat saved from last time.")
-            elif plat == "YouTube":
-                chat = os.path.join(WORK, f"yt_{vid}.live_chat.json")
-                if not os.path.exists(chat):
-                    log("Downloading the chat replay only (no video)...")
-                    run([sys.executable, "-m", "yt_dlp", "--skip-download", "--write-subs", "--sub-langs", "live_chat",
-                         "-o", os.path.join(WORK, f"yt_{vid}.%(ext)s"), url], log)
+            pool_top = rank_pool_size(s["top"])
+            if plat == "Podcast":
+                log("Reading the podcast speech to find moments...")
+                clips, length, note = speech_moments(info, s["pre"], s["post"], s["top"], s["sens"], log,
+                                                     pool_top=pool_top)
+            else:
+                if plat == "Twitch":
+                    chat = os.path.join(WORK, f"{vid}_chat.json")
+                    if not _twitch_chat_ok(chat):
+                        cli = find_cli()
+                        if not cli:
+                            raise RuntimeError("TwitchDownloaderCLI not found. Put TwitchDownloaderCLI.exe in this folder.")
+                        if os.path.exists(chat):
+                            try:
+                                os.remove(chat)
+                            except OSError:
+                                pass
+                        log("Downloading the chat only (no video)... long streams are fetched in pieces and resumed if restarted.")
+                        download_twitch_chat(cli, vid, chat, log)
+                        if not _twitch_chat_ok(chat):
+                            raise RuntimeError("Chat download failed. Check the link, or that the VOD still exists.")
+                    else:
+                        log("Using the chat saved from last time.")
+                elif plat == "YouTube":
+                    chat = os.path.join(WORK, f"yt_{vid}.live_chat.json")
                     if not os.path.exists(chat):
-                        raise RuntimeError("No chat replay found. This only works on YouTube live streams that kept their chat replay.")
+                        log("Downloading the chat replay only (no video)...")
+                        run(ytdlp_base("--skip-download", "--write-subs", "--sub-langs", "live_chat",
+                            "-o", os.path.join(WORK, f"yt_{vid}.%(ext)s"), url), log)
+                    else:
+                        log("Using the chat saved from last time.")
+                else:  # Kick
+                    chat = chat_file
+                    if not chat or not os.path.exists(chat):
+                        raise RuntimeError("For Kick, export the chat first (for example with the Streams Charts chat "
+                                           "downloader), then press 'Choose chat file' and try again.")
+                if plat == "YouTube" and not os.path.exists(chat):
+                    log("No live-chat replay found. Reading the video speech and subtitles instead...")
+                    clips, length, note = speech_moments(info, s["pre"], s["post"], s["top"], s["sens"], log,
+                                                         pool_top=pool_top)
                 else:
-                    log("Using the chat saved from last time.")
-            else:  # Kick
-                chat = chat_file
-                if not chat or not os.path.exists(chat):
-                    raise RuntimeError("For Kick, export the chat first (for example with the Streams Charts chat "
-                                       "downloader), then press 'Choose chat file' and try again.")
-            log("Looking for chat spikes...")
-            clips, length, note = analyze(chat, plat, s["pre"], s["post"], s["sens"], s["top"])
+                    try:
+                        log("Looking for chat spikes...")
+                        clips, length, note = analyze(chat, plat, s["pre"], s["post"], s["sens"], s["top"],
+                                                      pool_top=pool_top)
+                    except Exception as e:
+                        if plat != "YouTube":
+                            raise
+                        log(f"Could not use the chat replay ({e}); reading the video speech instead...")
+                        clips, length, note = speech_moments(info, s["pre"], s["post"], s["top"], s["sens"], log,
+                                                             pool_top=pool_top)
+            clips = rank_moments(clips, top=s["top"], log=log)
             state["clips"] = clips
             state["length"] = length
             state["saved"] = existing_starts(plat, vid)
@@ -770,10 +1242,10 @@ def main():
             if clips:
                 done = sum(1 for c in clips if any(abs(c["start"] - t) < 2 for t in state["saved"]))
                 extra = f" {done} already downloaded." if done else ""
-                log(f"Found {len(clips)} moments in ~{hms(length)} of stream.{extra} "
+                log(f"Found {len(clips)} moments in ~{hms(length)} of source.{extra} "
                     f"Press the big button to get the best {s['best']}.")
             else:
-                log("No clear spikes found. Try Sensitivity: More clips.")
+                log("No clear moments found. Try Sensitivity: More clips.")
         except Exception as e:
             log("ERROR: " + str(e))
         finally:
@@ -793,7 +1265,7 @@ def main():
                 continue
             ok = False
             for attempt in (1, 2):
-                rc = run(ytdlp_cmd(url, c, os.path.join(CLIPS, name), quality), log)
+                rc = download_moment(info, c, dst, quality, log, stem=os.path.join(CLIPS, name))
                 if rc == 0 and os.path.exists(dst) and os.path.getsize(dst) > 5000:
                     ok = True
                     break
@@ -867,7 +1339,7 @@ def main():
             else:
                 ok = False
                 for attempt in (1, 2):
-                    rc = run(ytdlp_cmd(url, c, os.path.join(CLIPS, name), quality), log)
+                    rc = download_moment(info, c, dst, quality, log, stem=os.path.join(CLIPS, name))
                     if rc == 0 and os.path.exists(dst) and os.path.getsize(dst) > 5000:
                         ok = True
                         break
@@ -887,8 +1359,8 @@ def main():
     def on_find():
         info = parse_link(url_var.get(), plat_var.get())
         if not info:
-            messagebox.showerror("Clip App", "That link was not recognised. Paste a Twitch VOD, Kick VOD or YouTube link "
-                                 "(or choose the platform).")
+            messagebox.showerror("Clip App", "That link was not recognised. Paste a Twitch VOD, Kick VOD, YouTube, "
+                                 "podcast or media link (or choose the platform).")
             return
         if cc is None:
             messagebox.showerror("Clip App", "chat_clipper.py must be in the same folder as clip_app.py")
@@ -924,8 +1396,8 @@ def main():
     def on_manual():
         info = parse_link(url_var.get(), plat_var.get())
         if not info:
-            messagebox.showerror("Clip App", "That link was not recognised. Paste a Twitch VOD, Kick VOD or YouTube link "
-                                 "(or choose the platform).")
+            messagebox.showerror("Clip App", "That link was not recognised. Paste a Twitch VOD, Kick VOD, YouTube, "
+                                 "podcast or media link (or choose the platform).")
             return
         rng = parse_range(manual_var.get())
         if rng is None:

@@ -3,8 +3,9 @@
 Layout App - turn wide stream clips into vertical 1080x1920 (Shorts / TikTok).
 
 It finds the streamer's facecam automatically (YuNet face detector, runs on CPU),
-puts it on top and keeps the full stream underneath on a soft blurred background.
-Clips without a facecam get the blurred-background layout instead.
+puts it on top and keeps a larger square gameplay crop underneath on a soft
+blurred background. Clips without a facecam get the blurred-background layout
+instead.
 
 Run:    python layout_app.py
 
@@ -27,7 +28,7 @@ CAM_H = 720
 BOT_H = OUT_H - CAM_H
 
 L_WIDE = "Keep original (wide)"
-L_CAM_FULL = "Facecam on top + whole video below"
+L_CAM_FULL = "Facecam on top + 1:1 game below"
 L_CAM_GAME = "Facecam on top + game below (cropped)"
 L_BLUR = "Blurred full frame"
 L_CENTER = "Center crop"
@@ -149,16 +150,69 @@ def detect_cam(video_path, samples=14, log=print):
     return (round(bx, 4), round(by, 4), round(bw, 4), round(bh, 4))
 
 
+def _cam_box(cam):
+    """Returns the facecam rectangle as (x, y, w, h) fractions of the frame."""
+    if cam.get("box"):
+        fx, fy, fw, fh = (float(v) for v in cam["box"])
+    else:
+        fw = float(cam.get("w", 25)) / 100.0
+        fh = float(cam.get("h", 25)) / 100.0
+        corner = cam.get("corner", "bottom-right")
+        fx = 0.0 if "left" in corner else 1.0 - fw
+        fy = 0.0 if "top" in corner else 1.0 - fh
+    fx = min(max(fx, 0.0), 1.0)
+    fy = min(max(fy, 0.0), 1.0)
+    fw = min(max(fw, 0.0), 1.0 - fx)
+    fh = min(max(fh, 0.0), 1.0 - fy)
+    return fx, fy, fw, fh
+
+
 def _cam_crop(cam):
     """Returns (ffmpeg crop filter, width fraction, height fraction)."""
-    if cam.get("box"):
-        fx, fy, fw, fh = cam["box"]
-        return (f"crop=trunc(iw*{fw:.4f}/2)*2:trunc(ih*{fh:.4f}/2)*2:"
-                f"trunc(iw*{fx:.4f}/2)*2:trunc(ih*{fy:.4f}/2)*2"), fw, fh
-    fw, fh = cam["w"] / 100.0, cam["h"] / 100.0
-    x = "0" if "left" in cam["corner"] else "iw-out_w"
-    y = "0" if "top" in cam["corner"] else "ih-out_h"
-    return f"crop=trunc(iw*{fw}/2)*2:trunc(ih*{fh}/2)*2:{x}:{y}", fw, fh
+    fx, fy, fw, fh = _cam_box(cam)
+    return (f"crop=trunc(iw*{fw:.4f}/2)*2:trunc(ih*{fh:.4f}/2)*2:"
+            f"trunc(iw*{fx:.4f}/2)*2:trunc(ih*{fy:.4f}/2)*2"), fw, fh
+
+
+def _square_game_crop(cam, W, H):
+    """Crop the largest square gameplay area that stays clear of the facecam."""
+    max_side = min(W, H) - min(W, H) % 2
+    if max_side < 2:
+        return "crop=2:2:0:0"
+    fx, fy, fw, fh = _cam_box(cam)
+    pad = max(6, int(round(max_side * 0.015)))
+    left = max(0, int(round(fx * W)) - pad)
+    top = max(0, int(round(fy * H)) - pad)
+    right = min(W, int(round((fx + fw) * W)) + pad)
+    bottom = min(H, int(round((fy + fh) * H)) + pad)
+    center_x, center_y = W / 2.0, H / 2.0
+
+    def overlaps(x, y, side):
+        ox = min(x + side, right) - max(x, left)
+        oy = min(y + side, bottom) - max(y, top)
+        return max(0, ox) * max(0, oy)
+
+    min_side = max(2, int(max_side * 0.45))
+    for side in range(max_side, min_side - 1, -2):
+        xs = {0, W - side, (W - side) // 2, left - side, right}
+        ys = {0, H - side, (H - side) // 2, top - side, bottom}
+        best = None
+        for x in xs:
+            x = max(0, min(W - side, x))
+            for y in ys:
+                y = max(0, min(H - side, y))
+                if overlaps(x, y, side):
+                    continue
+                dist = (x + side / 2.0 - center_x) ** 2 + (y + side / 2.0 - center_y) ** 2
+                if best is None or dist < best[0]:
+                    best = (dist, x, y)
+        if best:
+            return f"crop={side}:{side}:{best[1]}:{best[2]}"
+
+    side = max(2, int(max_side * 0.45) // 2 * 2)
+    x = max(0, (W - side) // 2)
+    y = max(0, (H - side) // 2)
+    return f"crop={side}:{side}:{x}:{y}"
 
 
 def vertical_cmd(src, dst, layout, cam=None):
@@ -189,18 +243,15 @@ def vertical_cmd(src, dst, layout, cam=None):
                  f"[a]{crop},scale=1080:{cam_h}:force_original_aspect_ratio=increase,crop=1080:{cam_h}[cam];"
                  f"[b]crop=trunc(ih*1080/{rest}/2)*2:ih,scale=1080:{rest}[game];"
                  f"[cam][game]vstack,setsar=1")
-        else:  # facecam on top, the whole stream right below, blur fills the rest (caption space)
-            full_h = int(round(1080 * H / W / 2) * 2) if W else rest
-            if full_h > rest:
-                fg = f"[b]scale=1080:{rest}:force_original_aspect_ratio=decrease[full];[t][full]overlay=(W-w)/2:{cam_h}+({rest}-h)/2"
-            else:
-                fg = f"[b]scale=1080:-2[full];[t][full]overlay=(W-w)/2:{cam_h}"
+        else:  # facecam on top, 1:1 gameplay below, blur fills the rest (caption space)
+            game_crop = _square_game_crop(cam, W, H)
             f = (f"[0:v]split=3[s][a][b];"
                  f"[s]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
                  f"boxblur=40:5,eq=brightness=-0.06[bg];"
                  f"[a]{crop},scale=1080:{cam_h}:force_original_aspect_ratio=increase,crop=1080:{cam_h}[cam];"
                  f"[bg][cam]overlay=0:0[t];"
-                 f"{fg},setsar=1")
+                 f"[b]{game_crop},scale=1080:1080[game];"
+                 f"[t][game]overlay=(W-w)/2:{cam_h}+({rest}-h)/2,setsar=1")
     return ["ffmpeg", "-y", "-nostats", "-i", src, "-filter_complex", f,
             "-c:v", "libx264", "-preset", "fast", "-crf", "20",
             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", dst]

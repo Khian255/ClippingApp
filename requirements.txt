@@ -1,8 +1,11 @@
-# Core downloader
-yt-dlp
+# Core downloader (includes yt-dlp-ejs for YouTube JS challenges)
+yt-dlp[default]
+# YouTube PO-token provider plugin (also build its Node.js script once; see README)
+bgutil-ytdlp-pot-provider==2.0.2
 
-# Vertical layout / facecam detection / previews
+# Local moment scoring / vertical layout / facecam detection / previews
 numpy
+onnxruntime
 opencv-python-headless<5
 
 # Captions

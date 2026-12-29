@@ -1,10 +1,12 @@
 THE PIPELINE
 
 1) python clip_app.py
-   Paste a Twitch or YouTube VOD link.
-   Press "Find moments" (downloads only the chat).
+   Paste a Twitch, Kick, YouTube, podcast, RSS feed or media link (or use
+   "Choose audio/video..." for a local podcast file).
+   Press "Find moments". Live chat is used when available. Regular YouTube
+   videos and podcasts use subtitles or local Whisper speech transcription.
    Press "Download the best clips automatically" (audio-checks the strongest
-   moments, skips muted/silent VOD parts, then downloads the rest).
+   moments, skips muted/silent parts, then downloads the rest).
    You can also type a moment yourself: 1:23:45, or a range 1:23:45-1:24:30,
    and press "Download this moment".
 
@@ -12,7 +14,8 @@ THE PIPELINE
    Add the clips from the clips folder.
    Press "Make vertical videos".
    The streamer's facecam is found automatically and put on top of a blurred
-   1080x1920 background. Clips without a corner facecam get the blurred layout.
+   1080x1920 background, with a larger 1:1 gameplay crop below that leaves the
+   duplicate facecam out. Clips without a corner facecam get the blurred layout.
    Output: <name>_vertical.mp4 next to the original.
 
 3) python caption_app.py
@@ -30,10 +33,47 @@ THE PIPELINE
 
 ALL-IN-ONE
    python clip_studio_pro.py   (NEW: better GUI, one window for the whole workflow)
-       Page 1 "Get clips": paste a link, press "Get the best clips". It reads only
-       the chat, checks the audio of the strongest moments (muted/silent VOD parts
-       are skipped and clips are moved onto the audible reaction), downloads them,
-       and (optionally) finishes them vertical + captioned + viral hook automatically.
+       Page 1 "Get clips": choose where clips are saved (remembered next time),
+       choose one final output (Original, Vertical, Captioned, or Hook), and
+       optionally type a name. "Clip timing" is Automatic by default: speech
+       clips snap to complete sentences and chat clips use natural chat groups
+       (about 30s normally, about 20s in Shorts). Choose Manual to use the
+       lead/tail seconds yourself; those boxes are disabled in Automatic.
+       The Preset menu has "YouTube Shorts - Cold Open (20s)": automatic timing,
+       final output Hook, and a 2.5s cold-open hook. The cold open shows the
+       actual clip start under the hook, then continues at 2.5s with no replay.
+       Changing timing, seconds/manual length/final output switches the preset
+       back to Custom. The preset affects new downloads only; old files are
+       not re-rendered. Press Cancel in the header to stop an active job.
+       Then paste a link or choose a podcast file and press "Get the best clips".
+       YouTube links need yt-dlp with its JavaScript challenge solver and
+       the bgutil PO-token provider:
+       "python -m pip install -U \"yt-dlp[default]\" \"bgutil-ytdlp-pot-provider==2.0.2\""
+       Keep Node.js 22+ installed. Build the provider once under
+       %USERPROFILE%\bgutil-ytdlp-pot-provider (see README Quick start).
+       Without the provider, YouTube metadata can load but audio/video
+       downloads may show HTTP Error 403. The app forces PO-token fetching
+       automatically. If YouTube stops working, update yt-dlp first; if 403
+       persists with the provider built, wait a few minutes and retry.
+       Live streams use chat replay when available; regular
+       YouTube videos automatically fall back to subtitles or local speech
+       transcription. Paste a YouTube link, podcast RSS/Atom feed URL, direct
+       audio/video URL, or local podcast file path, or use "Choose audio/video..."
+       and the Platform switches to Podcast. An RSS/Atom feed resolves to its
+       latest episode. Audio-only episodes become a vertical 1080x1920 waveform
+       cover so the rest of the pipeline still works; the first Whisper fallback
+       may download a model. Podcasts and chat-driven streams share the same
+       strongest-moment selection, audio check, finishing and cleaning steps.
+       You can still type a time in "Download a moment you spotted yourself".
+       It uses the chat, subtitles or speech, scores the strongest candidates
+       locally, checks the audio (muted/silent parts are skipped; automatic
+       clips keep their smart boundaries, manual clips are moved onto the
+       audible reaction), downloads them, finishes the chosen output, and
+       deletes the raw download plus unused intermediate renders. A custom
+       name is exact for one clip and becomes name_1, name_2, ... for a batch.
+       Old 50s downloads can make one-click skip a nearby 20s moment because
+       the app avoids starts closer than 30s; use "Find moments only" then
+       "Download selected" to download the new tight versions.
        Found moments are listed in stream order, with each start-end range shown
        as one timestamp. Click one for a picture preview. Picture mode saves only
        a PNG: it uses an already-downloaded clip when possible, otherwise it
@@ -44,16 +84,26 @@ ALL-IN-ONE
        If you spot a moment yourself while watching, type its time in
        "Download a moment you spotted yourself" (1:23:45 or a range
        1:23:45-1:24:30) and press "Download this moment".
+       Pages 2-6 each have a "Choose file..." button. Use it to pick any local
+       video directly for that step; it selects the video without running
+       anything, so you can work one step at a time by hand.
        Page 2 "Vertical 9:16": pick the look, preview a frame, make vertical videos.
        Page 3 "Captions": click the phone preview to choose where captions sit,
        then caption videos (makes a video vertical first if needed). Tick
        "Re-caption existing videos" (on by default) to overwrite older captions
        at the new spot; untick it to keep already-captioned files.
        Page 4 "Auto hook": preview and add a viral intro. It zooms into the
-       streamer's reaction, bounces an arrow over it, plays a green ding, then
-       cuts into the full clip with a camera shutter and a white flash. Set a
-       reaction peak in seconds (blank = middle), or use the peak found from the
-       chat spike. Add the hook automatically after captions on Page 1.
+       streamer's reaction, points a fully red bouncing arrow at the face,
+       plays a green ding, then cuts into the full clip with a camera shutter
+       and a white flash. Leave the reaction peak blank to auto-find the saved
+       peak for that moment (from chat or speech), then audio/video reaction.
+       Tick "Cold open (no replay)" to use the actual clip start under the hook and
+       resume the main clip after the hook; the reaction is shown once and the
+       total length stays the same. Leave it off for the original teaser style.
+       "Auto text hook" burns the strongest spoken line into the hook; type your
+       own text in "Custom hook text" to override it.
+       To make the hook automatically, choose Hook as the final output on
+       Page 1.
        Page 5 "Effects": type timestamps, add dings / camera shutters, preview and
        render. Effects use the hook when it exists, so apply them after the hook.
        The one-click pipeline cannot place these automatically.
@@ -63,11 +113,30 @@ ALL-IN-ONE
        The project list is remembered in work/clip_studio_pro.json.
        Closing the window asks whether to remove the pasted link; Cancel or the
        dialog's X keeps the app open if you clicked close by mistake.
-       Output: <name>_vertical.mp4, <name>_vertical_captioned.mp4,
-       <name>_hook.mp4 and <name>_fx.mp4 in clips/. Effect settings are shared
-       with effects_app.py.
+       Output: only the selected final file remains in the chosen clips folder.
+       With automatic names it keeps its stage suffix (<name>_vertical.mp4,
+       <name>_vertical_captioned.mp4, or <name>_hook.mp4). A custom name is
+       exact: name.mp4, or name_1.mp4, name_2.mp4, ... for a batch. Effect
+       settings are shared with the standalone effects tool.
 
    python clip_studio.py       (older all-in-one: clips, layout, captions, posting)
+                               supports the same chat/subtitle/speech and podcast
+                               moment finding as clip_app.py.
+
+
+LOCAL MOMENT SCORING
+   Clip App and Clip Studio Pro always score their candidate moments locally:
+   chat spikes or speech hook clues, speech rate, audio loudness and optional
+   sound-event reactions (laughter, shout, gasp, cheer) from YAMNet. There is
+   no service to start, no model choice, no API key and no toggle.
+   The first audio check downloads the 16 MB YAMNet ONNX model once into
+   work/models/yamnet-ac2ca3bd.onnx and verifies its checksum. If that
+   download or onnxruntime is unavailable, scoring continues without sound
+   events and logs a warning. Set CLIPPER_MODEL_DIR to keep the model
+   somewhere else. See README.md, licenses/ and THIRD-PARTY-NOTICES.md.
+   Ranking only reorders and trims candidates; clip timestamps are unchanged
+   by the score itself. The feature logic lives in moment_ranker.py and is
+   kept dependency-light for a future Android reference port.
 
 
 EXTRA

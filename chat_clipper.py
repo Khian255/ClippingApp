@@ -208,7 +208,12 @@ def main():
 
     video_len = None
     v = meta.get("video") or {}
-    if "end" in v and "start" in v:
+    try:
+        if v.get("length"):
+            video_len = float(v["length"])
+    except (TypeError, ValueError):
+        pass
+    if not video_len and "end" in v and "start" in v:
         video_len = float(v["end"]) - float(v["start"])
     if not video_len:
         video_len = comments[-1][0] + 30

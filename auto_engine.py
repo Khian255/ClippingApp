@@ -23,6 +23,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, "work")
 PROFILES = os.path.join(WORK, "profiles.json")
 
+try:
+    import clip_app as ca
+except ImportError:
+    ca = None
+
 AI_MODEL = "claude-haiku-5-5"
 AI_BASE = "https://api.anthropic.com"
 AI_SERVICE, AI_ACCOUNT = "ClipStudioAI", "anthropic_api_key"
@@ -107,8 +112,9 @@ def streamer_from(plat, url, chat_path=None):
 def youtube_channel(url):
     """Channel name via yt-dlp (needs internet). None if it can't be read."""
     try:
-        r = subprocess.run([sys.executable, "-m", "yt_dlp", "--skip-download", "--no-playlist",
-                            "--print", "%(channel)s", url], capture_output=True, text=True, timeout=45,
+        args = ["--skip-download", "--no-playlist", "--print", "%(channel)s", url]
+        cmd = ca.ytdlp_base(*args) if ca is not None else [sys.executable, "-m", "yt_dlp", *args]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
                            creationflags=NOFLASH)
         lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
         return lines[-1] if r.returncode == 0 and lines and lines[-1] != "NA" else None
@@ -202,7 +208,7 @@ def parse_hhmm(text):
 # ---------- yt-dlp upkeep ----------
 def update_ytdlp(log):
     log("Updating yt-dlp (Twitch, Kick and YouTube change often)...")
-    r = subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp"], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"], capture_output=True, text=True,
                        creationflags=NOFLASH)
     log("yt-dlp updated." if r.returncode == 0 else "Could not update yt-dlp: " + r.stderr[-150:])
     return r.returncode == 0

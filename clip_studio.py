@@ -2,15 +2,18 @@
 """
 Clip Studio - the whole flow in one window.
 
-  1. Clips    paste a stream link, find the best moments, download only those clips
+  1. Clips    paste a Twitch, Kick, YouTube or podcast link (or a local podcast
+              file), find the best moments from chat, subtitles or speech,
+              download only those clips
   2. Make     pick the facecam layout automatically and add captions
   3. Post     (optional) post to YouTube with your own title and caption
 
 It uses the other files in this folder, so keep them all together:
   clip_app.py  chat_clipper.py  layout_app.py  caption_app.py  post_app.py
 
-Setup:  pip install yt-dlp faster-whisper keyring "opencv-python-headless<5" \
+Setup:  python -m pip install "yt-dlp[default]" faster-whisper keyring "opencv-python-headless<5" \
                     google-api-python-client google-auth-oauthlib
+        Node.js 22+ for YouTube (and its PO-token provider; see README)
         TwitchDownloaderCLI.exe in this folder (Twitch only), ffmpeg installed
 Run:    python clip_studio.py
 """
@@ -96,8 +99,8 @@ def get_chat(plat, vid, url, chat_file, log):
             log("Using chat saved from last time.")
             return chat
         log("Downloading the chat replay only (no video)...")
-        run([sys.executable, "-m", "yt_dlp", "--skip-download", "--write-subs", "--sub-langs", "live_chat",
-                "-o", os.path.join(work, f"yt_{vid}.%(ext)s"), url], log)
+        run(ca.ytdlp_base("--skip-download", "--write-subs", "--sub-langs", "live_chat",
+                "-o", os.path.join(work, f"yt_{vid}.%(ext)s"), url), log)
         if not os.path.exists(chat):
             raise RuntimeError("No chat replay found. This only works on videos that were live streams with chat replay.")
         return chat
@@ -107,6 +110,28 @@ def get_chat(plat, vid, url, chat_file, log):
     return chat_file
 
 
+def get_moments(info, pre, post, top, sens, chat_file, log):
+    """Chat spikes normally; subtitles/speech for YouTube videos without chat and podcasts."""
+    plat, vid, url = info
+    opts = {"pre": pre, "post": post, "top": top, "sens": sens,
+            "model": "base", "lang": "Auto-detect"}
+    if plat == "Podcast":
+        log("Reading the podcast speech to find moments...")
+        import speech_clipper as sp
+        return sp.moments_for(info, opts, log)
+    try:
+        chat = get_chat(plat, vid, url, chat_file, log)
+        log("Looking for chat spikes...")
+        return ca.analyze(chat, plat, pre, post, sens, top)
+    except Exception as e:
+        if plat != "YouTube":
+            raise
+        log(f"Live-chat moments were not available ({e})")
+        log("Reading the video speech and subtitles instead...")
+        import speech_clipper as sp
+        return sp.moments_for(info, opts, log)
+
+
 def download_clip(info, clip, quality, log):
     """Downloads just one short segment. Returns (name, path)."""
     plat, vid, url = info
@@ -114,7 +139,13 @@ def download_clip(info, clip, quality, log):
     os.makedirs(raw_dir, exist_ok=True)
     name = f"{plat.lower()}_{vid}_{ca.hms(clip['start']).replace(':', '-')}"
     stem = os.path.join(raw_dir, name)
-    if run(ca.ytdlp_cmd(url, clip, stem, quality), log) != 0 or not os.path.exists(stem + ".mp4"):
+    if plat == "Podcast":
+        import speech_clipper as sp
+        try:
+            sp.cut_clip(info, clip, stem + ".mp4", quality, log)
+        except Exception as e:
+            raise RuntimeError("download failed (" + str(e) + ")")
+    elif run(ca.ytdlp_cmd(url, clip, stem, quality), log) != 0 or not os.path.exists(stem + ".mp4"):
         raise RuntimeError("download failed")
     return name, stem + ".mp4"
 
@@ -472,12 +503,14 @@ class Studio:
         s1 = self.section(top, "1   Stream link", side="left", last=True)
         self.url_var = tk.StringVar()
         ttk.Entry(s1, textvariable=self.url_var).pack(fill="x")
-        ttk.Label(s1, text="Paste a Twitch, Kick or YouTube VOD link", style="Hint.TLabel").pack(anchor="w", pady=(4, 8))
+        ttk.Label(s1, text="Paste a Twitch, Kick, YouTube or podcast link, or choose a podcast file",
+                  style="Hint.TLabel").pack(anchor="w", pady=(4, 8))
         r = ttk.Frame(s1)
         r.pack(fill="x")
         self.plat_var, self.chat_var = tk.StringVar(value="Auto-detect"), tk.StringVar()
         ttk.Label(r, text="Platform").pack(side="left")
         ttk.Combobox(r, textvariable=self.plat_var, values=ca.PLATFORMS, state="readonly", width=12).pack(side="left", padx=10)
+        self.btn(r, "Choose audio/video...", self.pick_media).pack(side="left", padx=(0, 10))
         self.chat_lbl = ttk.Label(r, text="Chat file (Kick only): none", style="Hint.TLabel")
         self.chat_lbl.pack(side="right")
         self.btn(r, "Choose chat file", self.pick_chat).pack(side="right", padx=10)
@@ -494,7 +527,7 @@ class Studio:
         ttk.Combobox(o, textvariable=self.sens_var, values=list(ca.SENSITIVITY), state="readonly", width=22).grid(row=1, column=1, columnspan=3, sticky="w", padx=8, pady=3)
         ttk.Label(o, text="Quality").grid(row=1, column=4, sticky="w", pady=3)
         ttk.Combobox(o, textvariable=self.q_var, values=["480", "720", "1080"], state="readonly", width=7).grid(row=1, column=5, padx=8, pady=3, sticky="w")
-        self.btn(s2, "Find moments   (gets the chat only, no video)", self.on_find, "accent").pack(anchor="w", pady=(10, 0))
+        self.btn(s2, "Find moments   (chat, subtitles or speech)", self.on_find, "accent").pack(anchor="w", pady=(10, 0))
 
         s3 = self.section(f, "3   Pick the moments to download", expand=True)
         self.tree = ttk.Treeview(s3, columns=("n", "start", "end", "score"), show="headings", height=4, selectmode="extended")
@@ -515,10 +548,22 @@ class Studio:
             self.chat_var.set(p)
             self.chat_lbl.configure(text="Chat file: " + os.path.basename(p))
 
+    def pick_media(self):
+        from tkinter import filedialog
+        p = filedialog.askopenfilename(
+            title="Choose a podcast audio or video file",
+            filetypes=[("Audio or video",
+                        "*.mp3 *.m4a *.wav *.ogg *.opus *.flac *.aac *.wma *.mp4 *.mov *.mkv *.webm *.avi *.m4v"),
+                       ("All files", "*.*")])
+        if p:
+            self.url_var.set(p)
+            self.plat_var.set("Podcast")
+
     def on_find(self):
         info = ca.parse_link(self.url_var.get(), self.plat_var.get())
         if not info:
-            return self.err("That link was not recognised. Paste a Twitch VOD, Kick VOD or YouTube link (or choose the platform).")
+            return self.err("That link was not recognised. Paste a Twitch VOD, Kick VOD, YouTube, podcast or media link "
+                            "(or choose the platform).")
         if ca.cc is None:
             return self.err("chat_clipper.py must be in the same folder as clip_studio.py")
         try:
@@ -531,9 +576,7 @@ class Studio:
 
     def find_worker(self, info, pre, post, top, sens, chat_file):
         try:
-            chat = get_chat(*info, chat_file, self.log)
-            self.log("Looking for chat spikes...")
-            clips, length, note = ca.analyze(chat, info[0], pre, post, sens, top)
+            clips, length, note = get_moments(info, pre, post, top, sens, chat_file, self.log)
             self.found = clips
             if note:
                 self.log("NOTE: " + note)
@@ -544,8 +587,8 @@ class Studio:
                     self.tree.insert("", "end", iid=str(i), values=(i + 1, ca.hms(c["start"]), ca.hms(c["end"]), f"{c['score']:.0f}"))
                 self.tree.selection_set([str(i) for i in range(min(5, len(clips)))])
             self.q.put(fill)
-            self.log(f"Found {len(clips)} moments in ~{ca.hms(length)} of stream. The top 5 are preselected." if clips
-                     else "No clear spikes found. Try Sensitivity: More clips.")
+            self.log(f"Found {len(clips)} moments in ~{ca.hms(length)} of source. The top 5 are preselected." if clips
+                     else "No clear moments found. Try Sensitivity: More clips.")
         except Exception as e:
             self.log("ERROR: " + str(e))
         finally:
